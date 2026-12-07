@@ -21,6 +21,10 @@ def search_jina(api_key: str, query: str, count: int, base_url: str = '') -> lis
     Returns:
         A list of SearchResult objects.
     """
+    query = (query or '').strip()
+    if not query:
+        raise ValueError('Jina search query must not be empty')
+
     jina_search_endpoint = base_url or 'https://s.jina.ai/'
 
     headers = {
@@ -30,11 +34,18 @@ def search_jina(api_key: str, query: str, count: int, base_url: str = '') -> lis
         'X-Retain-Images': 'none',
     }
 
-    payload = {'q': query, 'count': count if count <= 10 else 10}
+    payload = {'q': query, 'count': max(1, min(int(count), 10))}
 
     url = str(URL(jina_search_endpoint))
     response = requests.post(url, headers=headers, json=payload)
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        detail = (response.text or '').strip()[:500]
+        log.error('Jina search request failed (%s): %s', response.status_code, detail)
+        if detail:
+            raise requests.HTTPError(f'{exc} - {detail}', response=response) from exc
+        raise
     data = response.json()
 
     results = []

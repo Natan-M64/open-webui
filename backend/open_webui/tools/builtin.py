@@ -258,6 +258,9 @@ async def search_web(
     if __request__ is None:
         return JSONCodec.dumps({'error': 'Request context not available'})
 
+    if not query or not query.strip():
+        return JSONCodec.dumps({'error': 'Search query must not be empty'})
+
     try:
         engine = await Config.get('web.search.engine')
         user = UserModel(**__user__) if __user__ else None

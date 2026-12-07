@@ -74,7 +74,13 @@ class MessageSplit:
     messages: list[dict]
 
 
-async def split_messages(messages: list[dict], metadata: dict, system_prompt: str = '') -> MessageSplit:
+async def split_messages(
+    messages: list[dict],
+    metadata: dict,
+    system_prompt: str = '',
+    models: dict | None = None,
+    model_id: str | None = None,
+) -> MessageSplit:
     """Divide messages at the compaction boundary; under the threshold nothing is compacted."""
     config = await _load_config()
     if not config['enable']:
@@ -85,7 +91,13 @@ async def split_messages(messages: list[dict], metadata: dict, system_prompt: st
 
     messages, summary = _apply_latest_summary_checkpoint(messages)
     system_prompt = system_prompt or (get_content_from_message(system_messages[0]) if system_messages else '')
-    token_threshold = _resolve_token_threshold(config['token_threshold'], config['token_cap'], metadata)
+    token_threshold = _resolve_token_threshold(
+        config['token_threshold'],
+        config['explicit_token_cap'],
+        metadata,
+        models=models,
+        model_id=model_id,
+    )
     if token_threshold <= 0 or _estimate_request_tokens(messages, system_prompt, summary) <= token_threshold:
         return MessageSplit(system_messages, summary, [], messages)
 
@@ -240,10 +252,12 @@ async def _load_config() -> dict:
         'chat.context_compaction.prompt_template',
     )
     token_threshold = _parse_positive_int(values.get('chat.context_compaction.token_threshold')) or 80000
+    explicit_token_cap = _parse_positive_int(values.get('chat.context_compaction.token_cap'))
     return {
         'enable': bool(values.get('chat.context_compaction.enable', False)),
         'token_threshold': token_threshold,
-        'token_cap': _parse_positive_int(values.get('chat.context_compaction.token_cap')) or token_threshold,
+        'token_cap': explicit_token_cap or token_threshold,
+        'explicit_token_cap': explicit_token_cap,
         'retention_percentage': _clamp_retention_percentage(values.get('chat.context_compaction.retention_percentage')),
         'prompt_template': values.get('chat.context_compaction.prompt_template', '') or '',
     }
@@ -265,9 +279,42 @@ def _clamp_retention_percentage(value: Any) -> int:
     return min(50, max(10, parsed))
 
 
-def _resolve_token_threshold(global_threshold: int, global_cap: int, metadata: dict) -> int:
-    configured_threshold = _parse_positive_int((metadata.get('params') or {}).get('compact_token_threshold'))
-    return min(configured_threshold or global_threshold, global_cap)
+def _get_model_context_length(models: dict | None, model_id: str | None) -> int | None:
+    if not models or not model_id:
+        return None
+    model_info = models.get(model_id)
+    if not isinstance(model_info, dict):
+        return None
+    for candidate in (
+        model_info.get('context_length'),
+        (model_info.get('openai') or {}).get('context_length') if isinstance(model_info.get('openai'), dict) else None,
+        ((model_info.get('info') or {}).get('params') or {}).get('num_ctx')
+        if isinstance(model_info.get('info'), dict)
+        else None,
+    ):
+        if parsed := _parse_positive_int(candidate):
+            return parsed
+    return None
+
+
+def _resolve_token_threshold(
+    global_threshold: int,
+    explicit_cap: int | None,
+    metadata: dict,
+    models: dict | None = None,
+    model_id: str | None = None,
+) -> int:
+    params = metadata.get('params') or {}
+    configured_threshold = _parse_positive_int(params.get('compact_token_threshold'))
+    if configured_threshold:
+        return min(configured_threshold, explicit_cap) if explicit_cap else configured_threshold
+
+    target_model = model_id or metadata.get('model') or params.get('model')
+    if context_length := _get_model_context_length(models, target_model):
+        dynamic_threshold = max(1, int(context_length * 0.80))
+        return min(dynamic_threshold, explicit_cap) if explicit_cap else dynamic_threshold
+
+    return min(global_threshold, explicit_cap) if explicit_cap else global_threshold
 
 
 def _usage_token_count(usage: dict) -> int:
@@ -563,6 +610,37 @@ async def _generate_summary(
             return text
 
     prompt = await render_prompt(summary_prompt_template)
+    compactor_ctx = _get_model_context_length(models, task_model_id) or 128000
+    max_compactor_tokens = max(4000, int(compactor_ctx * 0.70))
+
+    if _estimate_tokens(prompt) > max_compactor_tokens and len(compacted) > 1:
+        rolling_summary = summary
+        for chunk in _chunk_messages_by_tokens(compacted, max(2000, max_compactor_tokens // 2)):
+            chunk_prompt = replace_prompt_variable(summary_prompt_template, get_last_user_message(chunk) or '')
+            chunk_prompt = replace_messages_variable(chunk_prompt, [*chunk, *messages])
+            chunk_prompt = replace_messages_variable(chunk_prompt, chunk, 'COMPACTED_MESSAGES')
+            chunk_prompt = replace_messages_variable(chunk_prompt, messages, 'RECENT_MESSAGES')
+            chunk_prompt = prompt_variables_template(chunk_prompt, {'{{PREVIOUS_SUMMARY}}': rolling_summary or ''})
+            chunk_prompt = await prompt_template(chunk_prompt, user)
+            chunk_payload = apply_params_to_form_data(
+                {
+                    'model': task_model_id,
+                    'messages': [{'role': 'user', 'content': chunk_prompt}],
+                    'stream': False,
+                    'metadata': metadata,
+                },
+                models[task_model_id],
+                task_model_params,
+            )
+            try:
+                chunk_resp = await generate_chat_completion(request, form_data=chunk_payload, user=user)
+                if chunk_text := _response_text(chunk_resp).strip():
+                    rolling_summary = chunk_text
+            except Exception:
+                pass
+        if rolling_summary and rolling_summary != summary:
+            return rolling_summary
+
     payload = {
         'model': compaction_model_id,
         'messages': [{'role': 'user', 'content': prompt}],
@@ -671,3 +749,21 @@ def _estimate_tokens(value: Any) -> int:
         return 0
 
     return max(1, len(value) // 4)
+
+
+def _chunk_messages_by_tokens(messages: list[dict], max_tokens: int) -> list[list[dict]]:
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    current_tokens = 0
+    for message in messages:
+        msg_tokens = _estimate_messages_tokens([message])
+        if current and current_tokens + msg_tokens > max_tokens:
+            chunks.append(current)
+            current = [message]
+            current_tokens = msg_tokens
+        else:
+            current.append(message)
+            current_tokens += msg_tokens
+    if current:
+        chunks.append(current)
+    return chunks
