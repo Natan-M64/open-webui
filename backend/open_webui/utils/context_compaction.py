@@ -628,7 +628,7 @@ async def _generate_summary(
             return text
 
     prompt = await render_prompt(summary_prompt_template)
-    compactor_ctx = _get_model_context_length(models, task_model_id) or 128000
+    compactor_ctx = _get_model_context_length(models, compaction_model_id) or 128000
     max_compactor_tokens = max(4000, int(compactor_ctx * 0.70))
 
     if _estimate_tokens(prompt) > max_compactor_tokens and len(compacted) > 1:
@@ -642,13 +642,13 @@ async def _generate_summary(
             chunk_prompt = await prompt_template(chunk_prompt, user)
             chunk_payload = apply_params_to_form_data(
                 {
-                    'model': task_model_id,
+                    'model': compaction_model_id,
                     'messages': [{'role': 'user', 'content': chunk_prompt}],
                     'stream': False,
                     'metadata': metadata,
                 },
-                models[task_model_id],
-                task_model_params,
+                models[compaction_model_id],
+                system_model_params,
             )
             try:
                 chunk_resp = await generate_chat_completion(request, form_data=chunk_payload, user=user)

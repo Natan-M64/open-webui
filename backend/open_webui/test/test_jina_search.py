@@ -18,6 +18,7 @@ class TestJinaSearch(unittest.TestCase):
         mock_response = MagicMock()
         mock_response.status_code = 422
         mock_response.text = '{"detail": "Query is invalid"}'
+        mock_response.json.return_value = {'detail': 'Query is invalid'}
         mock_response.raise_for_status.side_effect = requests.HTTPError(
             '422 Client Error: Unprocessable Entity for url: https://s.jina.ai/',
             response=mock_response,
@@ -32,6 +33,26 @@ class TestJinaSearch(unittest.TestCase):
         self.assertEqual(sent_payload['q'], 'valid query')
         self.assertEqual(sent_payload['count'], 10)
         self.assertIn('Query is invalid', str(ctx.exception))
+
+    def test_no_results_42206_returns_empty_list(self):
+        mock_response = MagicMock()
+        mock_response.status_code = 422
+        mock_response.json.return_value = {
+            'data': None,
+            'code': 422,
+            'name': 'AssertionFailureError',
+            'status': 42206,
+            'message': 'No search results available for query "foo"',
+        }
+        mock_response.raise_for_status.side_effect = requests.HTTPError(
+            '422 Client Error: Unprocessable Entity for url: https://s.jina.ai/',
+            response=mock_response,
+        )
+
+        with patch('open_webui.retrieval.web.jina_search.requests.post', return_value=mock_response):
+            results = search_jina('test-key', 'foo', 5)
+
+        self.assertEqual(results, [])
 
     def test_count_clamped_to_at_least_one(self):
         mock_response = MagicMock()
