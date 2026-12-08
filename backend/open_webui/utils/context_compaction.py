@@ -334,7 +334,11 @@ def _usage_token_count(usage: dict) -> int:
     return prompt_tokens + completion_tokens
 
 
-async def get_chat_context_usage(chat: Any, model_id: str | None = None) -> dict | None:
+async def get_chat_context_usage(
+    chat: Any,
+    model_id: str | None = None,
+    models: dict | None = None,
+) -> dict | None:
     config = await _load_config()
     if not config['enable']:
         return None
@@ -351,10 +355,24 @@ async def get_chat_context_usage(chat: Any, model_id: str | None = None) -> dict
     messages_map = await Chats.get_messages_map_by_chat_id(chat.id)
     messages = get_message_list(messages_map or history.get('messages') or {}, current_id)
 
-    params = ((chat.chat or {}).get('params') or {}).copy()
-    if model_id:
-        params['model'] = model_id
-    threshold = _resolve_token_threshold(config['token_threshold'], config['token_cap'], {'params': params})
+    resolved_model_id = model_id or next(
+        (m.get('model') for m in reversed(messages) if isinstance(m, dict) and m.get('model')),
+        None,
+    )
+    if not resolved_model_id:
+        chat_models = chat_data.get('models') or []
+        resolved_model_id = chat_models[0] if chat_models else None
+
+    params = (chat_data.get('params') or {}).copy()
+    if resolved_model_id:
+        params['model'] = resolved_model_id
+    threshold = _resolve_token_threshold(
+        config['token_threshold'],
+        config['explicit_token_cap'],
+        {'params': params},
+        models=models,
+        model_id=resolved_model_id,
+    )
     messages, summary = _apply_latest_summary_checkpoint(messages)
     return _build_context_usage(_estimate_request_tokens(messages, '', summary), threshold)
 
