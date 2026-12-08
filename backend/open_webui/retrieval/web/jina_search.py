@@ -41,6 +41,16 @@ def search_jina(api_key: str, query: str, count: int, base_url: str = '') -> lis
     try:
         response.raise_for_status()
     except requests.HTTPError as exc:
+        if response.status_code == 422:
+            try:
+                err_body = response.json()
+            except ValueError:
+                err_body = {}
+            if isinstance(err_body, dict) and (
+                err_body.get('status') == 42206 or 'No search results available' in str(err_body.get('message', ''))
+            ):
+                log.info('Jina search returned no results for query: %s', query)
+                return []
         detail = (response.text or '').strip()[:500]
         log.error('Jina search request failed (%s): %s', response.status_code, detail)
         if detail:
