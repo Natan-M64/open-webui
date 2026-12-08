@@ -436,13 +436,30 @@
 	const getContextThreshold = (
 		modelId: string | undefined,
 		models: Model[],
-		params: { compact_token_threshold?: unknown }
+		params: { compact_token_threshold?: unknown; num_ctx?: unknown }
 	) => {
 		const model = models.find((item) => item.id === modelId);
 		const threshold = Number(
 			model?.info?.params?.compact_token_threshold ?? params?.compact_token_threshold
 		);
-		return Number.isFinite(threshold) && threshold > 0 ? threshold : null;
+		if (Number.isFinite(threshold) && threshold > 0) {
+			return threshold;
+		}
+
+		const candidates = [
+			(model as { context_length?: unknown } | undefined)?.context_length,
+			(model as { openai?: { context_length?: unknown } } | undefined)?.openai?.context_length,
+			model?.info?.params?.num_ctx,
+			params?.num_ctx
+		];
+		for (const candidate of candidates) {
+			const contextLength = Number(candidate);
+			if (Number.isFinite(contextLength) && contextLength > 0) {
+				return Math.max(1, Math.floor(contextLength * 0.8));
+			}
+		}
+
+		return null;
 	};
 
 	// Same source as ProviderDetails.svelte.
